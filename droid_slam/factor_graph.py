@@ -17,10 +17,13 @@ else:
 
 
 class FactorGraph:
-    def __init__(self, video, update_op, device="cuda", corr_impl="volume", max_factors=-1, upsample=False):
+    def __init__(self, video, update_op, device="cuda", corr_impl="volume", max_factors=-1, upsample=False, net_device=None):
         self.video = video
         self.update_op = update_op
         self.device = device
+        # where the per-edge hidden states live; "cpu" keeps them in host memory and moves each chunk to the GPU
+        # only while it is updated (update_lowmem): same computation, less GPU memory for large global BA graphs
+        self.net_device = net_device or device
         self.max_factors = max_factors
         self.corr_impl = corr_impl
         self.upsample = upsample
@@ -122,7 +125,13 @@ class FactorGraph:
             ix = torch.arange(len(self.age))[torch.argsort(self.age).cpu()]
             self.rm_factors(ix >= self.max_factors - ii.shape[0], store=True)
 
-        net = self.video.nets[ii].to(self.device).unsqueeze(0)
+        if self.net_device == self.device:
+            net = self.video.nets[ii].to(self.device).unsqueeze(0)
+        else:
+            net = torch.empty((len(ii),) + self.video.nets.shape[1:], dtype=self.video.nets.dtype, device=self.net_device)
+            for k in range(0, len(ii), 1024):
+                net[k:k + 1024] = self.video.nets[ii[k:k + 1024]].to(self.net_device)
+            net = net.unsqueeze(0)
 
         # correlation volume for new edges
         if self.corr_impl == "volume":
@@ -169,7 +178,7 @@ class FactorGraph:
             self.corr = self.corr[~mask]
 
         if self.net is not None:
-            self.net = self.net[:,~mask]
+            self.net = self.net[:,(~mask).to(self.net.device)]
 
         if self.inp is not None:
             self.inp = self.inp[:,~mask]
@@ -296,12 +305,12 @@ class FactorGraph:
                         corr1 = corr_op(coords1[:,v], rig * iis, rig * jjs + (iis == jjs).long())
 
                         net, delta, weight, damping, upmask = \
-                            self.update_op(self.net[:,v], self.video.inps[None,iis], corr1, motn[:,v], iis, jjs)
+                            self.update_op(self.net[:,v.to(self.net.device)].to(self.device), self.video.inps[None,iis], corr1, motn[:,v], iis, jjs)
 
                         if self.upsample:
                             self.video.upsample(torch.unique(iis), upmask)
 
-                    self.net[:,v] = net
+                    self.net[:,v.to(self.net.device)] = net.to(self.net.device)
                     self.target[:,v] = coords1[:,v] + delta.float()
                     self.weight[:,v] = weight.float()
                     self.damping[torch.unique(iis)] = damping
